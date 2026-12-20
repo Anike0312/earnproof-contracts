@@ -2327,6 +2327,39 @@ impl ProtocolConfigContract {
         )
     }
 
+    pub fn derive_contract_call_receipt_digest(
+        env: Env,
+        caller: Address,
+        operation: Symbol,
+        arguments_commitment: BytesN<32>,
+        result_code: u32,
+        events_root: BytesN<32>,
+        state_revision: u64,
+    ) -> BytesN<32> {
+        earnproof_shared::compute_contract_call_receipt_digest(
+            &env,
+            &caller,
+            &operation,
+            &arguments_commitment,
+            result_code,
+            &events_root,
+            state_revision,
+        )
+    }
+
+    /// Returns the immutable quorum and signer digest captured when a schema
+    /// approval proposal was created; later policy changes cannot rewrite it.
+    pub fn get_schema_approval_quorum_snapshot(
+        env: Env,
+        proposal_id: BytesN<32>,
+    ) -> Option<GovernanceApprovalSnapshot> {
+        let proposal = Self::get_critical_action_proposal(env.clone(), proposal_id.clone())?;
+        if !matches!(proposal.action, CriticalAction::SchemaApproval(_)) {
+            return None;
+        }
+        Self::get_critical_action_snapshot(env, proposal_id)
+    }
+
     pub fn is_canonical_signature(env: Env, signature: Bytes) -> bool {
         let policy = earnproof_shared::CanonicalSignaturePolicy {
             scheme_id: 1,
