@@ -1,10 +1,12 @@
 #![no_std]
 
 use earnproof_shared::{
-    event_checkpoint, oldest_retained_sequence, AdminTransferState, AdminTransferStatus,
+    event_checkpoint, oldest_retained_sequence, signed_intent_domain, AdminTransferState, AdminTransferStatus,
     ConfigChangeCategory, ConfigChangeSummary, ContractError, CriticalAction, CriticalActionPolicy,
-    CriticalActionProposal, DisputeFilingAnchor, DisputeFilingPolicy, EmergencyAction,
+    CriticalActionProposal, GovernanceProposalSummary, BuildProvenanceRoot,
+    UpgradeSourceAttestation, DisputeFilingAnchor, DisputeFilingPolicy, EmergencyAction,
     EmergencyActionProposal, EmergencyFastTrackPolicy, EventDomain, EventSequenceRange,
+    EventAccumulatorCheckpoint,
     GenesisRecord, GovernanceActionDomain, GovernanceApprovalEligibility,
     GovernanceApprovalSnapshot, GovernanceApproverSnapshot, GovernanceApproverVersion, HistoryKind,
     HistoryRetention, HistoryRetentionState, InterfaceVersion, MigrationStatus,
@@ -33,7 +35,7 @@ use earnproof_shared::{
     hash_algorithm_permits, HashAlgorithmRecord, HashAlgorithmUse, ProtocolConfigError,
 };
 use soroban_sdk::{
-    contract, contractevent, contractimpl, contracttype, xdr::ToXdr, Address, BytesN, Env, Symbol,
+    contract, contractevent, contractimpl, contracttype, xdr::ToXdr, Address, Bytes, BytesN, Env, Symbol,
     Vec,
 };
 
@@ -51,10 +53,30 @@ pub struct PausedCapabilityBitmap {
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SignatureSchemeRegistryVersion {
+    pub scheme_id: u32,
+    pub name: Symbol,
+    pub encoding_version: u32,
+    pub active: bool,
+    pub retired: bool,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NonceDomainPolicy {
     pub version: u32,
     pub window_size: u64,
     pub domain: BytesN<32>,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CanonicalSignatureConfig {
+    pub encoding_version: u32,
+    pub min_length: u32,
+    pub max_length: u32,
+    pub low_s_required: bool,
+    pub strict_ordering: bool,
 }
 
 #[contracttype]
@@ -117,6 +139,10 @@ enum DataKey {
     CriticalActionSnapshot(BytesN<32>),
     CriticalApproverSnapshot(BytesN<32>),
     CriticalActionNonce,
+    CriticalActionProposalIndex(u32),
+    CriticalActionProposalCount,
+    UpgradeSourceAttestation(BytesN<32>),
+    BuildProvenanceRoot,
     PauseAcknowledger(Address),
     PauseAcknowledgementHash(BytesN<32>),
     PauseAcknowledgementHistory(u32),
@@ -149,6 +175,21 @@ enum DataKey {
     MigrationFinalCheckpoint,
     /// Governance-triggered invariant audit receipt.
     GovernanceInvariantReceipt(BytesN<32>),
+    /// Monotonic sequence per privileged operation domain.
+    PrivilegedActionSequence(Symbol),
+    /// Pending guardian set and its activation delay.
+    GuardianRotation,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GuardianRotationState {
+    pub version: u32,
+    pub current_guardians: Vec<Address>,
+    pub pending_guardians: Vec<Address>,
+    pub threshold: u32,
+    pub proposed_at: u32,
+    pub activates_at: u32,
 }
 
 // ?? admin transfer events ?????????????????????????????????????????????????????????
@@ -2313,6 +2354,85 @@ impl ProtocolConfigContract {
         Ok(())
     }
 
+    /// Returns the active signature schemes and their canonical encoding policy.
+    pub fn get_signature_scheme_registry(
+        env: Env,
+    ) -> (Vec<SignatureSchemeRegistryVersion>, CanonicalSignatureConfig) {
+        let mut schemes = Vec::new(&env);
+        schemes.push_back(SignatureSchemeRegistryVersion {
+            scheme_id: 1,
+            name: Symbol::new(&env, "ed25519"),
+            encoding_version: 1,
+            active: true,
+            retired: false,
+        });
+        (
+            schemes,
+            CanonicalSignatureConfig {
+                encoding_version: 1,
+                min_length: 64,
+                max_length: 64,
+                low_s_required: false,
+                strict_ordering: true,
+            },
+        )
+    }
+
+    pub fn derive_contract_call_receipt_digest(
+        env: Env,
+        caller: Address,
+        operation: Symbol,
+        arguments_commitment: BytesN<32>,
+        result_code: u32,
+        events_root: BytesN<32>,
+        state_revision: u64,
+    ) -> BytesN<32> {
+        earnproof_shared::compute_contract_call_receipt_digest(
+            &env,
+            &caller,
+            &operation,
+            &arguments_commitment,
+            result_code,
+            &events_root,
+            state_revision,
+        )
+    }
+
+    /// Returns the immutable quorum and signer digest captured when a schema
+    /// approval proposal was created; later policy changes cannot rewrite it.
+    pub fn get_schema_approval_quorum_snapshot(
+        env: Env,
+        proposal_id: BytesN<32>,
+    ) -> Option<GovernanceApprovalSnapshot> {
+        let proposal = Self::get_critical_action_proposal(env.clone(), proposal_id.clone())?;
+        if !matches!(proposal.action, CriticalAction::SchemaApproval(_)) {
+            return None;
+        }
+        Self::get_critical_action_snapshot(env, proposal_id)
+    }
+
+    pub fn is_canonical_signature(env: Env, signature: Bytes) -> bool {
+        let policy = earnproof_shared::CanonicalSignaturePolicy {
+            scheme_id: 1,
+            encoding_version: 1,
+            min_length: 64,
+            max_length: 64,
+            low_s_required: false,
+            strict_ordering: true,
+        };
+        earnproof_shared::is_canonical_signature(&policy, &signature)
+    }
+
+    /// Returns only approvals that still match the proposal's immutable
+    /// signer snapshot. Duplicate addresses therefore never increase quorum.
+    pub fn get_distinct_approval_count(env: Env, proposal_id: BytesN<32>) -> u32 {
+        let Some(proposal) = Self::get_critical_action_proposal(env.clone(), proposal_id.clone())
+        else {
+            return 0;
+        };
+        Self::eligible_approval_count(&env, &proposal_id, &proposal)
+    }
+
     pub fn get_critical_action_policy(env: Env) -> CriticalActionPolicy {
         Self::critical_action_policy(&env)
     }
@@ -2342,6 +2462,92 @@ impl ProtocolConfigContract {
 
     pub fn get_emergency_policy(env: Env) -> EmergencyFastTrackPolicy {
         Self::emergency_policy(&env)
+    }
+
+    /// Returns the domain separator that must prefix every signed intent.
+    pub fn get_signed_intent_domain(env: Env, operation: Symbol) -> BytesN<32> {
+        signed_intent_domain(
+            &env,
+            PROTOCOL_CONFIG_INTERFACE_VERSION,
+            &operation,
+            Self::get_contract_version(env.clone()),
+        )
+    }
+
+    /// Returns and advances the monotonic sequence for a privileged action.
+    pub fn next_privileged_action_sequence(
+        env: Env,
+        domain: Symbol,
+    ) -> Result<u64, ContractError> {
+        let key = DataKey::PrivilegedActionSequence(domain);
+        let next = env
+            .storage()
+            .instance()
+            .get::<_, u64>(&key)
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or(ContractError::InvalidState)?;
+        env.storage().instance().set(&key, &next);
+        Ok(next)
+    }
+
+    pub fn get_privileged_action_sequence(env: Env, domain: Symbol) -> u64 {
+        env.storage()
+            .instance()
+            .get(&DataKey::PrivilegedActionSequence(domain))
+            .unwrap_or(0)
+    }
+
+    /// Schedules a guardian set change behind an explicit ledger delay.
+    pub fn schedule_guardian_rotation(
+        env: Env,
+        guardians: Vec<Address>,
+        threshold: u32,
+        delay_ledgers: u32,
+    ) -> Result<GuardianRotationState, ContractError> {
+        let admin = Self::get_admin(env.clone())?;
+        Self::require_auth(&admin);
+        if guardians.len() == 0 || threshold == 0 || threshold > guardians.len() || delay_ledgers == 0 {
+            return Err(ContractError::InvalidInput);
+        }
+        let current = Self::emergency_policy(&env);
+        let proposed_at = env.ledger().sequence();
+        let activates_at = proposed_at
+            .checked_add(delay_ledgers)
+            .ok_or(ContractError::InvalidTimingConfig)?;
+        let state = GuardianRotationState {
+            version: 1,
+            current_guardians: current.guardians,
+            pending_guardians: guardians,
+            threshold,
+            proposed_at,
+            activates_at,
+        };
+        env.storage().persistent().set(&DataKey::GuardianRotation, &state);
+        Ok(state)
+    }
+
+    pub fn get_guardian_rotation(env: Env) -> Option<GuardianRotationState> {
+        env.storage().persistent().get(&DataKey::GuardianRotation)
+    }
+
+    /// Applies a scheduled guardian rotation only after its activation ledger.
+    pub fn activate_guardian_rotation(env: Env) -> Result<EmergencyFastTrackPolicy, ContractError> {
+        let state = Self::get_guardian_rotation(env.clone()).ok_or(ContractError::InvalidState)?;
+        if env.ledger().sequence() < state.activates_at {
+            return Err(ContractError::InvalidTimingConfig);
+        }
+        let current = Self::emergency_policy(&env);
+        let policy = EmergencyFastTrackPolicy {
+            enabled: current.enabled,
+            threshold: state.threshold,
+            guardians: state.pending_guardians,
+            max_lifetime_ledgers: current.max_lifetime_ledgers,
+        };
+        Self::validate_emergency_policy(&env, &policy)?;
+        env.storage().instance().set(&DataKey::EmergencyFastTrackPolicy, &policy);
+        env.storage().persistent().remove(&DataKey::GuardianRotation);
+        Ok(policy)
     }
 
     /// Bootstraps the emergency policy. After normal threshold governance is
@@ -2442,6 +2648,24 @@ impl ProtocolConfigContract {
             );
         }
         proposal
+    }
+
+    /// Removes an unused emergency authorization after its expiry ledger.
+    pub fn expire_emergency_authorization(
+        env: Env,
+        proposal_id: BytesN<32>,
+    ) -> Result<(), ContractError> {
+        let key = DataKey::EmergencyActionProposal(proposal_id);
+        let proposal: EmergencyActionProposal = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(ContractError::ApprovalProposalNotFound)?;
+        if env.ledger().sequence() < proposal.expires_at {
+            return Err(ContractError::ApprovalProposalExpired);
+        }
+        env.storage().persistent().remove(&key);
+        Ok(())
     }
 
     pub fn approve_emergency_action(
@@ -2608,6 +2832,12 @@ impl ProtocolConfigContract {
         };
         let key = DataKey::CriticalActionProposal(proposal_id.clone());
         env.storage().persistent().set(&key, &proposal);
+        env.storage()
+            .persistent()
+            .set(&DataKey::CriticalActionProposalIndex(nonce), &proposal_id);
+        env.storage()
+            .instance()
+            .set(&DataKey::CriticalActionProposalCount, &nonce);
         let domain_key = DataKey::CriticalActionDomain(proposal_id.clone());
         let domain = GovernanceActionDomain {
             encoding_version: GOVERNANCE_ACTION_HASH_VERSION,
@@ -2679,6 +2909,40 @@ impl ProtocolConfigContract {
             );
         }
         proposal
+    }
+
+    /// Bounded cursor-based discovery of critical governance proposals.
+    pub fn get_governance_proposals(
+        env: Env,
+        cursor: u32,
+        limit: u32,
+    ) -> Result<Vec<GovernanceProposalSummary>, ContractError> {
+        if limit == 0 || limit > 50 {
+            return Err(ContractError::InvalidInput);
+        }
+        let total = env
+            .storage()
+            .instance()
+            .get::<_, u32>(&DataKey::CriticalActionProposalCount)
+            .unwrap_or(0);
+        let mut out = Vec::new(&env);
+        let mut index = cursor.saturating_add(1);
+        while index <= total && out.len() < limit {
+            if let Some(id) = env
+                .storage()
+                .persistent()
+                .get::<_, BytesN<32>>(&DataKey::CriticalActionProposalIndex(index))
+            {
+                if let Some(proposal) = Self::get_critical_action_proposal(env.clone(), id.clone()) {
+                    out.push_back(GovernanceProposalSummary { proposal_id: id, proposal });
+                }
+            }
+            if index == u32::MAX {
+                break;
+            }
+            index += 1;
+        }
+        Ok(out)
     }
 
     /// Returns the domain metadata for a V1 proposal, or `None` for a legacy
@@ -3266,6 +3530,30 @@ impl ProtocolConfigContract {
         })
     }
 
+    /// Returns a deterministic hash anchor for the current event accumulator.
+    pub fn get_event_accumulator_checkpoint(
+        env: Env,
+        domain: EventDomain,
+    ) -> Result<EventAccumulatorCheckpoint, ContractError> {
+        let range = Self::get_event_sequence_range(env.clone(), domain)?;
+        let accumulator = env.crypto().sha256(
+            &(
+                Symbol::new(&env, "event_accumulator"),
+                env.current_contract_address(),
+                domain,
+                range.latest_emitted,
+                range.checkpoint,
+            )
+                .to_xdr(&env),
+        );
+        Ok(EventAccumulatorCheckpoint {
+            version: earnproof_shared::EVENT_ACCUMULATOR_CHECKPOINT_VERSION,
+            domain,
+            sequence: range.latest_emitted,
+            accumulator,
+        })
+    }
+
     /// Total number of change-history entries ever appended. Also the cursor
     /// value a caller should pass to `get_config_history` to read only
     /// entries recorded after the most recent page it consumed.
@@ -3285,6 +3573,80 @@ impl ProtocolConfigContract {
             .instance()
             .get(&DataKey::ContractVersion)
             .unwrap_or(0)
+    }
+
+    /// Commits the source, recipe, toolchain, and artifact provenance root
+    /// used to produce an approved build.
+    pub fn commit_build_provenance_root(
+        env: Env,
+        source_revision: BytesN<32>,
+        build_recipe: BytesN<32>,
+        toolchain: BytesN<32>,
+        artifact_hash: BytesN<32>,
+    ) -> Result<BuildProvenanceRoot, ContractError> {
+        let admin = Self::get_admin(env.clone())?;
+        Self::require_auth(&admin);
+        let root = env.crypto().sha256(
+            &(
+                Symbol::new(&env, "build_provenance_root"),
+                source_revision.clone(),
+                build_recipe.clone(),
+                toolchain.clone(),
+                artifact_hash.clone(),
+                Self::get_contract_version(env.clone()),
+            )
+                .to_xdr(&env),
+        );
+        let record = BuildProvenanceRoot {
+            version: 1,
+            source_revision,
+            build_recipe,
+            toolchain,
+            artifact_hash,
+            root,
+            committed_at: env.ledger().sequence(),
+            committed_by: admin,
+        };
+        env.storage().persistent().set(&DataKey::BuildProvenanceRoot, &record);
+        Ok(record)
+    }
+
+    pub fn get_build_provenance_root(env: Env) -> Option<BuildProvenanceRoot> {
+        env.storage().persistent().get(&DataKey::BuildProvenanceRoot)
+    }
+
+    /// Records the source attestation hash that an upgrade approval is bound to.
+    pub fn approve_upgrade_with_source_attestation(
+        env: Env,
+        wasm_hash: BytesN<32>,
+        new_version: u32,
+        source_attestation_hash: BytesN<32>,
+    ) -> Result<UpgradeSourceAttestation, ContractError> {
+        if source_attestation_hash == BytesN::from_array(&env, &[0; 32]) {
+            return Err(ContractError::InvalidInput);
+        }
+        Self::approve_upgrade(env.clone(), wasm_hash.clone(), new_version);
+        let admin = Self::get_admin(env.clone())?;
+        let record = UpgradeSourceAttestation {
+            version: 1,
+            wasm_hash: wasm_hash.clone(),
+            source_attestation_hash,
+            target_version: new_version,
+            approved_by: admin,
+            approved_at: env.ledger().sequence(),
+        };
+        env.storage().persistent().set(
+            &DataKey::UpgradeSourceAttestation(wasm_hash),
+            &record,
+        );
+        Ok(record)
+    }
+
+    pub fn get_upgrade_source_attestation(
+        env: Env,
+        wasm_hash: BytesN<32>,
+    ) -> Option<UpgradeSourceAttestation> {
+        env.storage().persistent().get(&DataKey::UpgradeSourceAttestation(wasm_hash))
     }
 
     /// Admin-only: add `wasm_hash` to the upgrade allowlist and record the

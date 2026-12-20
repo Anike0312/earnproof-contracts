@@ -813,6 +813,47 @@ pub struct GovernanceExecutionReceipt {
     pub receipt_hash: BytesN<32>,
 }
 
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContractCallReceiptDigest {
+    pub version: u32,
+    pub caller: Address,
+    pub operation: Symbol,
+    pub arguments_commitment: BytesN<32>,
+    pub result_code: u32,
+    pub events_root: BytesN<32>,
+    pub state_revision: u64,
+    pub digest: BytesN<32>,
+}
+
+pub const CONTRACT_CALL_RECEIPT_DIGEST_VERSION: u32 = 1;
+
+pub fn compute_contract_call_receipt_digest(
+    env: &Env,
+    caller: &Address,
+    operation: &Symbol,
+    arguments_commitment: &BytesN<32>,
+    result_code: u32,
+    events_root: &BytesN<32>,
+    state_revision: u64,
+) -> BytesN<32> {
+    env.crypto()
+        .sha256(
+            &(
+                CONTRACT_CALL_RECEIPT_DIGEST_VERSION,
+                Symbol::new(env, "contract_call_receipt"),
+                caller.clone(),
+                operation.clone(),
+                arguments_commitment.clone(),
+                result_code,
+                events_root.clone(),
+                state_revision,
+            )
+                .to_xdr(env),
+        )
+        .to_bytes()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn compute_governance_receipt_hash(
     env: &Env,
@@ -2018,6 +2059,38 @@ pub const EVENT_RANGE_VERSION: u32 = 1;
 /// Spacing between reported checkpoint sequences.
 pub const EVENT_CHECKPOINT_INTERVAL: u64 = 16;
 
+/// Stable accumulator checkpoint exposed to indexers for privileged/event streams.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EventAccumulatorCheckpoint {
+    pub version: u32,
+    pub domain: EventDomain,
+    pub sequence: u64,
+    pub accumulator: BytesN<32>,
+}
+
+pub const EVENT_ACCUMULATOR_CHECKPOINT_VERSION: u32 = 1;
+
+/// Domain-separates every signed intent by contract, interface, operation, and
+/// deployed contract version. Callers can include this value in signatures.
+pub fn signed_intent_domain(
+    env: &Env,
+    interface_version: InterfaceVersion,
+    operation: &Symbol,
+    contract_version: u32,
+) -> BytesN<32> {
+    env.crypto().sha256(
+        &(
+            Symbol::new(env, "earnproof_signed_intent"),
+            env.current_contract_address(),
+            interface_version,
+            operation.clone(),
+            contract_version,
+        )
+            .to_xdr(env),
+    )
+}
+
 /// Event domains for which a contract reports a sequence range. Every event
 /// in a domain advances that domain's sequence by exactly one, in the same
 /// transaction, so a rolled-back transaction advances nothing.
@@ -2211,6 +2284,40 @@ pub struct UpgradeApproval {
     pub approved_by: Address,
     /// Committed execution precondition digest
     pub precondition_digest: BytesN<32>,
+}
+
+/// Source-attestation binding captured alongside an upgrade approval.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpgradeSourceAttestation {
+    pub version: u32,
+    pub wasm_hash: BytesN<32>,
+    pub source_attestation_hash: BytesN<32>,
+    pub target_version: u32,
+    pub approved_by: Address,
+    pub approved_at: u32,
+}
+
+/// Immutable build provenance root committed by governance.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BuildProvenanceRoot {
+    pub version: u32,
+    pub source_revision: BytesN<32>,
+    pub build_recipe: BytesN<32>,
+    pub toolchain: BytesN<32>,
+    pub artifact_hash: BytesN<32>,
+    pub root: BytesN<32>,
+    pub committed_at: u32,
+    pub committed_by: Address,
+}
+
+/// Bounded governance proposal discovery result.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GovernanceProposalSummary {
+    pub proposal_id: BytesN<32>,
+    pub proposal: CriticalActionProposal,
 }
 
 /// Upper bound on the number of identifiers a single bounded batch issuer

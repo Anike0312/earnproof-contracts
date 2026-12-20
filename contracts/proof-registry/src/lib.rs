@@ -6,6 +6,7 @@
 #[allow(unused_imports)]
 use earnproof_shared::{
     consent_withdrawal_commitment, disclosure_consent_commitment, event_checkpoint,
+    signed_intent_domain, EventAccumulatorCheckpoint,
     is_interface_compatible, AdminTransferState, AdminTransferStatus, ApprovalQuery,
     ApprovalStatus, ArchivedProofRecord, BatchValidationError, BatchValidationReason,
     BatchValidationResult, ConsentWithdrawalRecord, ContractError, DisputeActorClass,
@@ -30,7 +31,7 @@ use earnproof_shared::{
 };
 use soroban_sdk::{
     contract, contractclient, contractevent, contractimpl, contracttype, Address, Bytes, BytesN,
-    Env, Symbol, Vec,
+    Env, Symbol, Vec, xdr::ToXdr,
 };
 
 /// Minimum `issuer-registry` interface version this contract can bind to.
@@ -182,6 +183,8 @@ enum DataKey {
     ParticipantCommitment(Address),
     /// `(proof, commitment)` pair for a subject-authorized actor.
     SubjectActor(BytesN<32>, BytesN<32>),
+    /// Explicit, issuer-authorized proof expiry extension record.
+    ProofExpiryExtension(BytesN<32>),
     /// Ring buffer slot for invariant checkpoint receipts.
     InvariantCheckpointRing(u32),
     /// Monotonically-increasing total count of invariant checkpoint receipts.
@@ -453,6 +456,26 @@ pub struct ProofActivationAcknowledged {
     pub sequence: u64,
 }
 
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProofExpiryExtension {
+    pub proof_id_hash: BytesN<32>,
+    pub previous_expires_at: u64,
+    pub new_expires_at: u64,
+    pub authorized_by: Address,
+    pub policy_version: u32,
+    pub reason_code: u32,
+    pub extended_at: u64,
+}
+
+#[contractevent]
+pub struct ProofExpiryExtended {
+    pub proof_id_hash: BytesN<32>,
+    pub previous_expires_at: u64,
+    pub new_expires_at: u64,
+    pub reason_code: u32,
+}
+
 #[contractevent]
 pub struct ConsentReceiptCommitted {
     pub proof_id_hash: BytesN<32>,
@@ -463,6 +486,70 @@ pub struct ConsentReceiptCommitted {
 
 #[contractimpl]
 impl ProofRegistryContract {
+    pub fn authorize_proof_expiry_extension(
+        env: Env,
+        proof_id_hash: BytesN<32>,
+        expected_expires_at: u64,
+        new_expires_at: u64,
+        reason_code: u32,
+    ) -> Result<ProofExpiryExtension, ProofError> {
+        Self::ensure_not_decommissioned(&env)?;
+        if reason_code == 0 || new_expires_at <= expected_expires_at {
+            return Err(ProofError::MalformedInput);
+        }
+        let key = DataKey::Proof(proof_id_hash.clone());
+        let mut record: ProofRecord = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(ProofError::ProofNotFound)?;
+        if record.status == ProofStatus::Revoked {
+            return Err(ProofError::ProofAlreadyRevoked);
+        }
+        if record.expires_at != expected_expires_at {
+            return Err(ProofError::MalformedInput);
+        }
+        if new_expires_at <= Self::monotonic_timestamp(&env) {
+            return Err(ProofError::ProofExpired);
+        }
+        Self::require_auth(&record.issuer_address);
+        let extension_key = DataKey::ProofExpiryExtension(proof_id_hash.clone());
+        if env.storage().persistent().has(&extension_key) {
+            return Err(ProofError::EvidenceBundleAlreadyCommitted);
+        }
+        let extension = ProofExpiryExtension {
+            proof_id_hash: proof_id_hash.clone(),
+            previous_expires_at: record.expires_at,
+            new_expires_at,
+            authorized_by: record.issuer_address.clone(),
+            policy_version: Self::get_authority_policy_version(env.clone()),
+            reason_code,
+            extended_at: Self::monotonic_timestamp(&env),
+        };
+        record.expires_at = new_expires_at;
+        env.storage().persistent().set(&key, &record);
+        env.storage().persistent().set(&extension_key, &extension);
+        Self::extend_proof_key_ttl(env.clone(), &key);
+        Self::extend_proof_key_ttl(env.clone(), &extension_key);
+        ProofExpiryExtended {
+            proof_id_hash,
+            previous_expires_at: expected_expires_at,
+            new_expires_at,
+            reason_code,
+        }
+        .publish(&env);
+        Ok(extension)
+    }
+
+    pub fn get_proof_expiry_extension(
+        env: Env,
+        proof_id_hash: BytesN<32>,
+    ) -> Option<ProofExpiryExtension> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::ProofExpiryExtension(proof_id_hash))
+    }
+
     /// Records an issuer-authorized, hash-only disclosure-consent receipt.
     /// Multiple receipts are indexed independently by their commitment hash.
     pub fn commit_disclosure_consent(
@@ -736,6 +823,40 @@ impl ProofRegistryContract {
             }
             _ => Err(ProofError::UnsupportedEventDomain),
         }
+    }
+
+    /// Returns the domain separator that must prefix signed proof intents.
+    pub fn get_signed_intent_domain(env: Env, operation: Symbol) -> BytesN<32> {
+        signed_intent_domain(
+            &env,
+            InterfaceVersion::new(1, 0, 0),
+            &operation,
+            Self::get_contract_version(env.clone()),
+        )
+    }
+
+    /// Returns a deterministic accumulator anchor for consent withdrawal events.
+    pub fn get_event_accumulator_checkpoint(
+        env: Env,
+        domain: EventDomain,
+    ) -> Result<EventAccumulatorCheckpoint, ProofError> {
+        let range = Self::get_event_sequence_range(env.clone(), domain)?;
+        let accumulator = env.crypto().sha256(
+            &(
+                Symbol::new(&env, "event_accumulator"),
+                env.current_contract_address(),
+                domain,
+                range.latest_emitted,
+                range.checkpoint,
+            )
+                .to_xdr(&env),
+        );
+        Ok(EventAccumulatorCheckpoint {
+            version: earnproof_shared::EVENT_ACCUMULATOR_CHECKPOINT_VERSION,
+            domain,
+            sequence: range.latest_emitted,
+            accumulator,
+        })
     }
 
     fn ensure_not_decommissioned(env: &Env) -> Result<(), ProofError> {
